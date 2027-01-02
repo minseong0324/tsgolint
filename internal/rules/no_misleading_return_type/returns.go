@@ -74,7 +74,7 @@ func (c *analysis) uncheckedIndex(node *ast.Node) bool {
 			return false
 		}
 		if !known {
-			name, known = c.memberName(node)
+			name, known = utils.GetStaticMemberAccessValue(tc, node)
 		}
 		return !known || tc.GetPropertyOfType(t, name) == nil
 	})

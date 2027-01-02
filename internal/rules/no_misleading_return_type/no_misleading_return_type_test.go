@@ -1,7 +1,6 @@
 package no_misleading_return_type
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/typescript-eslint/tsgolint/internal/rule_tester"
@@ -1834,6 +1833,24 @@ class Values {
   [Symbol.iterator](): string | null { return 'value'; }
 }
 `},
+		// typescript-eslint evaluates keys.read and finds the overloads of read.
+		{Code: `
+const keys = { read: 'read' };
+class Values {
+  read(): string;
+  read() { return 'value'; }
+  static [keys.read](): string | null { return 'value'; }
+}
+`},
+		// typescript-eslint cannot evaluate either key and treats them as equal.
+		{Code: `
+enum Key { Read = 'read', Write = 'write' }
+class Values {
+  [Key.Read](): string;
+  [Key.Read]() { return 'value'; }
+  [Key.Write](): string | null { return 'value'; }
+}
+`},
 	}, []rule_tester.InvalidTestCase{
 		{Code: `
 class Values {
@@ -1847,26 +1864,6 @@ class Values {
 			{Line: 6, Column: 21, EndLine: 6, EndColumn: 25, MessageId: "unnecessaryType"},
 		}},
 		{Code: `
-class Values {
-  static [Symbol.iterator](): string;
-  static [Symbol.iterator]() { return 'value'; }
-  [Symbol.asyncIterator](): string | null { return 'value'; }
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 5, Column: 38, EndLine: 5, EndColumn: 42, MessageId: "unnecessaryType"},
-		}},
-		{Code: `
-const keys = { value: 'read', other: 'other', enabled: true } as const;
-class Values {
-  static [keys.value](): string;
-  static [keys.value]() { return 'value'; }
-  read(): string | null { return 'value'; }
-  [keys.other](): string | null { return 'value'; }
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 7, Column: 28, EndLine: 7, EndColumn: 32, MessageId: "unnecessaryType"},
-		}},
-		{Code: `
 abstract class Values {
   abstract read(): string;
   #read(): string | null { return 'value'; }
@@ -1875,8 +1872,8 @@ abstract class Values {
 			{Line: 4, Column: 21, EndLine: 4, EndColumn: 25, MessageId: "unnecessaryType"},
 		}},
 		{Code: `
-const read = Symbol.for('read');
-const other = Symbol.for('other');
+const read = 'read';
+const other = 'other';
 class Values {
   static [read](): string;
   static [read]() { return 'value'; }
@@ -1885,54 +1882,21 @@ class Values {
 `, Errors: []rule_tester.InvalidTestCaseError{
 			{Line: 7, Column: 23, EndLine: 7, EndColumn: 27, MessageId: "unnecessaryType"},
 		}},
-		{Code: `
-const keys = Object.freeze({ read: 'read', write: 'write' } as const);
-class Store {
-  static [keys.read](): string;
-  static [keys.read]() { return 'value'; }
-  read(): string | null { return 'value'; }
-  [keys.write](): string | null { return 'value'; }
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 7, Column: 28, EndLine: 7, EndColumn: 32, MessageId: "unnecessaryType"},
-		}},
 	})
 }
 
-func TestComputedIndexKeys(t *testing.T) {
+func TestIndexedAccess(t *testing.T) {
 	t.Parallel()
 	const values = "declare const values: { id: string; [key: string]: string };\n"
-	const getValue = "function getValue(): string | undefined { return values[keys.value]; }\n"
-	const lookup = values + "const keys = { value: 'id' };\n" + getValue
-	valid := []rule_tester.ValidTestCase{
-		{Code: values + `function read(): string | undefined { return values['\ud800id'.slice(3)]; }`},
-		{Code: `declare const values: { 3: string; [key: number]: string };
-function read(): string | undefined { return values['\ud800'.length]; }`},
-		{Code: values + "const keys = Object.seal({ value: 'id' }); keys.value = 'other';\n" + getValue},
-		{Code: values + "const keys = { value: 'id', nested: { count: 0 } }; keys.nested.count = 1;\n" + getValue},
-		{Code: values + `const keys = ['id', 'other'];
-keys.shift();
-function getValue(): string | undefined { return values[keys[0]]; }`},
-		{Code: values + `const keys = [{ value: 'id' }];
-function getValue(i: number): string | undefined {
-  keys[i].value = 'missing';
-  return values[keys[0].value];
-}`},
-		{Code: values + `function getValue(String: (s: string) => string): string | undefined {
-  return values[String('id')];
-}`},
-		{Code: values + `function getValue(Object: { freeze(s: string): string }): string | undefined {
-  return values[Object.freeze('id')];
-}`},
-		{Code: values + `const keys = { ['__proto__']: 'id' };
-function getValue(): string | undefined { return values[keys['__proto__']]; }`},
-		{Code: values + `const a = { value: 'id' }, b = { value: 'id', n: 0 };
-[1].slice(b.n);
-Object.assign(b, { value: 'missing' });
-function read(flag: boolean): string | undefined {
-  return flag ? values[a.value] : values[b.value];
-}`},
-		{Code: values + `function viaAlias(): string | undefined {
+	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.minimal.json", t, &NoMisleadingReturnTypeRule, []rule_tester.ValidTestCase{
+		// Keys read through objects, arrays and calls are not evaluated, so the lookup may miss.
+		{Code: values + `const keys = { value: 'id' } as const;
+function getValue(): string | undefined { return values[keys.value]; }`},
+		{Code: values + `const names = ['id'] as const;
+function getValue(): string | undefined { return values[names[0]]; }`},
+		{Code: values + `function getValue(): string | undefined { return values[' id'.trim()]; }`},
+		// typescript-eslint evaluates key.value without the write through alias.
+		{Code: values + `function getValue(): string | undefined {
   const key = { value: 'id' };
   const alias = key;
   alias.value = 'missing';
@@ -1942,321 +1906,13 @@ function read(flag: boolean): string | undefined {
   const item = items[0];
   return item;
 }`},
-	}
-	for _, write := range []string{
-		"values[keys.value] = 'ok';",
-		"const other: Record<string, string> = {}; other[(keys.value)] = 'ok';",
-		"const counts: Record<string, number> = {}; counts[keys.value]++;",
-		"keys!.value = 'missing';",
-		"const alias = keys; alias.value = 'missing';",
-		"const { ref } = { ref: keys }; ref.value = 'missing';",
-		"const [ref] = [keys]; ref.value = 'missing';",
-		"const { ref } = { ref: keys }; const alias = ref; alias.value = 'missing';",
-		"let alias = keys; alias.value = 'missing'; alias = { value: 'id' };",
-		"let alias: typeof keys; alias = keys; alias.value = 'missing';",
-		"const box = { keys, other: Math.random() }; box.keys.value = 'missing';",
-		"declare const i: number; const list = [keys, { value: 'id' }]; list[i].value = 'missing';",
-		"const list = [{ value: 'id' }, keys]; list.reverse(); list[0].value = 'missing';",
-		"const box = { ref: { value: 'id' } }; box.ref = keys; box.ref.value = 'missing';",
-		"declare const flag: boolean; const ref = flag ? keys : { value: 'id' }; ref.value = 'missing';",
-		"function ref() { return keys; } ref().value = 'missing';",
-		"function pass(k: typeof keys) { return k; } pass(keys).value = 'missing';",
-		"const set: (k: typeof keys) => void = k => { k.value = 'missing'; }; set(keys);",
-		"function peek(k: typeof keys) {} const set: typeof peek = k => { k.value = 'missing'; }; set(keys);",
-		"const box = { ref: keys, get read() { this.ref.value = 'missing'; return 0; } }; const field = 'read'; void box[field];",
-		"const box = new Proxy({ ref: keys }, { set() { return true; } }); box.ref = { value: 'id' }; box.ref.value = 'missing';",
-		"const field = { get name() { return 'value'; }, set name(v: string) {} }; field.name = 'other'; Reflect.set(keys, field.name, 'missing');",
-		"function set(move: boolean, ...xs: (typeof keys)[]) { if (move) xs.shift(); xs[0].value = 'missing'; } set(true, { value: 'id' }, keys);",
-		"const source = {}; Object.assign(source, { value: 'missing' }); Object.assign(keys, { ...source });",
-		"function set(k: typeof keys) { k.value = 'missing'; } set.call(null, keys);",
-		"function set(k: typeof keys) { k.value = 'missing'; } set.apply(null, [keys]);",
-		"const other = { value: 'missing' }; Object.assign(keys, other); Object.assign(other, keys);",
-		"function first(k: typeof keys, next: typeof keys) { k.value = 'missing'; } let x = keys; first(x, x = { value: 'id' });",
-		"const box = { ref: keys }; const a = [box.ref, box.ref = { value: 'id' }]; a[0].value = 'missing';",
-		"const box = { ref: keys }; box.ref ||= { value: 'id' }; box.ref.value = 'missing';",
-		"const a = [{ value: 'id' }]; a.fill(keys); a.pop()!.value = 'missing';",
-		"const a = [{ value: 'id' }]; const patch = { 0: a[0] }; patch[0] = keys; Object.assign(a, patch); a[0].value = 'missing';",
-		"[keys, { value: 'id' }].map(k => ({ k }))[0].k.value = 'missing';",
-		"[keys, { value: 'id' }].map((k, i, a) => ({ k: (a[1] = keys, k) }))[1].k.value = 'missing';",
-		"const box = { key: keys, get count() { this.key.value = 'missing'; return 1; } }; Object.assign(keys, box);",
-		"function save(this: typeof keys) { return () => { this.value = 'missing'; }; } const run = save.call(keys); save.call({ value: 'id' }); run();",
-		"const box = { ref: keys }; const { ref } = box; box.ref = { value: 'id' }; ref.value = 'missing';",
-		"function select(useKey: boolean) { if (useKey) return keys; return { value: 'id' }; } select(true).value = 'missing';",
-		"function set(k: typeof keys) { k.value = 'missing'; } let k = keys; const args: [typeof keys] = [k]; k = { value: 'id' }; set.apply(null, args);",
-		"function set(k: typeof keys) { arguments[0] = keys; arguments[0].value = 'missing'; } set({ value: 'id' });",
-		"function set(k: typeof keys) { k.value = 'missing'; } const args: [typeof keys] = [{ value: 'id' }]; [args[0]] = [...([keys] as const)]; set.apply(null, args);",
-		"function set(k: typeof keys) { k.value = 'missing'; } const args: [typeof keys] = [{ value: 'id' }]; const alias = args; alias[0] = keys; set.apply(null, args);",
-		"function copy(this: { slot: typeof keys }, k: typeof keys) { this.slot.value = k.value; } copy.call({ slot: keys }, { value: 'missing' });",
-		"function set(this: { slot: typeof keys }, k: typeof keys) { this.slot = keys; this.slot.value = k.value; } const obj = { set, slot: { value: 'id' } }; obj.set({ value: 'missing' });",
-		"function set(k: typeof keys) { k.value = 'missing'; } const run = set.bind(null, keys); run();",
-		"function set(k: typeof keys) { k.value = 'missing'; } set.call.bind(set)(null, keys);",
-		"function id(k: typeof keys) { return k; } const get = id.bind(null, keys); get().value = 'missing';",
-		"function set(this: (typeof keys)[]) { this[0].value = 'missing'; } set.call([keys]);",
-		"function run(fn: (k: typeof keys) => void) { fn(keys); } run(k => { k.value = 'missing'; });",
-		"const obj: { set(k: typeof keys): void } = { set(k) { k.value = 'missing'; } }; obj.set(keys);",
-		"let k = keys; const map = new Map([['key', k]]); k = { value: 'id' }; map.get('key')!.value = 'missing';",
-		"[{ value: 'id' }, keys].splice(-1)[0].value = 'missing';",
-		"const first = (xs: (typeof keys)[]) => xs.map(x => x)[0]; first([{ value: 'id' }]); first([keys]).value = 'missing';",
-		"const map = new Map([['key', keys]]); map.get('key')!.value = 'missing';",
-		"const map = new Map<number, typeof keys>(); map.set(1, keys); map.get(1)!.value = 'missing';",
-		"new Set([keys]).forEach(k => { k.value = 'missing'; });",
-		"const list = [{ value: 'id' }, keys]; const ref = list; ref.reverse(); list.at(0)!.value = 'missing';",
-		"[keys].find(k => k.value === 'id')!.value = 'missing';",
-		"[keys].filter(Boolean)[0].value = 'missing';",
-		"[keys].map(k => ({ k }))[0].k.value = 'missing';",
-		"function set(this: typeof keys) { this.value = 'missing'; } set.call(keys);",
-		"function pass(k: typeof keys) { return k; } pass.apply(null, [keys]).value = 'missing';",
-		"function set(...items: (typeof keys)[]) { items.shift(); items.at(0)!.value = 'missing'; } set({ value: 'id' }, keys);",
-		"const box = { get key() { return keys; } }; box.key.value = 'missing';",
-		"const box = { get item() { return keys; }, set item(k: typeof keys) { k.value = 'missing'; } }; const field = 'item'; box[field] = keys;",
-		"class Box { set item(k: typeof keys) {} get item() { return keys; } } new Box().item.value = 'missing';",
-		"[keys].forEach(k => { k.value = 'missing'; });",
-		"[keys].at(0)!.value = 'missing';",
-		"[keys].pop()!.value = 'missing';",
-		"[keys].map(k => k)[0].value = 'missing';",
-		"function set(...args: (typeof keys)[]) { args[1].value = 'missing'; } set({ value: 'id' }, keys);",
-		"function set(k: typeof keys) { k.value = 'missing'; } set(...[keys] as const);",
-		"function set(k: typeof keys): void; function set(k: typeof keys) { k.value = 'missing'; } set(keys);",
-		"let a = keys; const b = a; a = b; a.value = 'missing';",
-		"const [ref] = [keys]; Object.assign(ref, { value: 'missing' });",
-		"function set(k: typeof keys) { const ref = k; ref.value = 'missing'; } set(keys);",
-		"const method = 'assign'; Object[method](keys, { value: 'missing' });",
-		"const assign = Object.assign; assign(keys, { value: 'missing' });",
-		"Reflect.set(keys, 'value', 'missing');",
-		"function set(k: typeof keys) { k.value = 'missing'; } set(keys);",
-		"function set(k: typeof keys, enabled: boolean) { if (enabled) k.value = 'missing'; } set(keys, true);",
-		"function set(k: typeof keys, flag: boolean) { const enabled = !flag; flag = true; if (enabled) k.value = 'missing'; } set(keys, false);",
-		"function set(k: typeof keys, flag: boolean) { if (flag !== (flag = false)) k.value = 'missing'; } set(keys, true);",
-		"function set(k: typeof keys, flag: boolean, enabled = !flag) { if (enabled) k.value = 'missing'; } set(keys, true); set(keys, false);",
-		"function set(k: typeof keys, n: number) { n++; if (n > 0) k.value = 'missing'; } set(keys, 0);",
-		"function set(k: typeof keys, flag: boolean) { for (let i = 0; i < 2; i++) { if (flag) k.value = 'missing'; flag = true; } } set(keys, false);",
-		"function set(k = keys) { k.value = 'missing'; } set();",
-		"function set(k: typeof keys) { arguments[0].value = 'missing'; } set.apply(null, [keys]);",
-		"const structuredClone = (k: typeof keys) => k; structuredClone(keys).value = 'missing';",
-		"const map = new Map([['k', { value: 'id' }]]); const ref = map; ref.set('k', keys); map.get('k')!.value = 'missing';",
-		"const index = { n: 1 }; index.n = 0; [keys, { value: 'id' }].slice(index.n)[0].value = 'missing';",
-		"const list = [{ value: 'id' }, keys]; function reorder(xs: typeof list) { xs.reverse(); } reorder(list); list[0].value = 'missing';",
-		"const list = [keys]; const first = list[0]; list[0] = { value: 'id' }; first.value = 'missing';",
-		"[keys, { value: 'id' }].filter((_, i) => i === 0)[0].value = 'missing';",
-		"function copy(k: { ref: typeof keys }) { return { ...k }; } copy.bind(null, { ref: keys })().ref.value = 'missing';",
-		"const xs = [keys].map(k => ({ ...k })); xs.push(keys); xs[1].value = 'missing';",
-		"const map = new Map([['a', keys]]); const k = { id: 'a' }; k.id = 'b'; map.set(k.id, { value: 'id' }); map.get('a')!.value = 'missing';",
-	} {
-		valid = append(valid, rule_tester.ValidTestCase{Code: lookup + write})
-	}
-	for _, alias := range []string{"Object.seal(keys.nested)", "({ ...keys }).nested"} {
-		valid = append(valid, rule_tester.ValidTestCase{Code: values + `const keys = { nested: { value: 'id' } };
-const alias = ` + alias + `;
-alias.value = 'missing';
-function getValue(): string | undefined { return values[keys.nested.value]; }`})
-	}
-	// The index is 0, but evaluating it requires an oversized intermediate string.
-	half := "const half = '" + strings.Repeat("0", maxKeyBytes/2) + "';\n"
-	for _, expr := range []string{"half + half + '0'", "`${half}${half}0`"} {
-		valid = append(valid, rule_tester.ValidTestCase{Code: half + `declare const values: { 0: string; [key: number]: string };
-function getValue(): string | undefined { return values[+(` + expr + `)]; }`})
-	}
-	invalid := []rule_tester.InvalidTestCase{
-		{Code: `
-declare const values: { id: string; [key: string]: string };
-const keys = { value: 'id', fallback: null } as const;
-const names = ['id'] as const;
-function getByName(): string | undefined {
-  return values[keys['value']];
-}
-function getByIndex(): string | undefined {
-  return values[names[0]];
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 5, Column: 32, EndLine: 5, EndColumn: 41, MessageId: "unnecessaryType"},
-			{Line: 8, Column: 33, EndLine: 8, EndColumn: 42, MessageId: "unnecessaryType"},
-		}},
-		{Code: `
-declare const values: { 0: string; name: string; [key: string]: string };
-const defaults = { id: 0 };
-const nameKey = 'NAME';
-const keys = { ...defaults, nameKey };
-function getValue(byName: boolean): string | undefined {
-  return byName ? values[keys.nameKey.toLowerCase()] : values[String(keys.id)];
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 6, Column: 46, EndLine: 6, EndColumn: 55, MessageId: "unnecessaryType"},
-		}},
-		{Code: `
-declare const values: { 3: string; id: string; [key: string]: string };
-const names = ['id'] as const;
-const keys = ['other', ...names, ...names] as const;
-function getValue(byName: boolean): string | undefined {
-  return byName ? values[keys[2]] : values[keys.length];
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 5, Column: 46, EndLine: 5, EndColumn: 55, MessageId: "unnecessaryType"},
-		}},
-		{Code: `
-declare const values: { id: string; [key: string]: string };
-const keys = Object.seal({ ['__proto__']: 'other', value: 'id' });
-function getValue(): string | undefined {
-  return values[keys.value];
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 4, Column: 31, EndLine: 4, EndColumn: 40, MessageId: "unnecessaryType"},
-		}},
-		{Code: `
-declare const values: { id: string; [key: string]: string };
-const key = ' id'.trimStart().concat('-key');
-function getValue(): string | undefined {
-  return values[key.slice(0, -4)];
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 4, Column: 31, EndLine: 4, EndColumn: 40, MessageId: "unnecessaryType"},
-		}},
-		{Code: `
-declare const values: { null: string; [key: string]: string };
-function getValue(): string | undefined {
-  return values[String(null)];
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 3, Column: 31, EndLine: 3, EndColumn: 40, MessageId: "unnecessaryType"},
-		}},
-		{Code: `
-declare const values: { id: string; [key: string]: string };
-function getValue(): string | undefined {
-  return values['🔑id'.slice(2)];
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 3, Column: 31, EndLine: 3, EndColumn: 40, MessageId: "unnecessaryType"},
-		}},
-		{Code: values + `const method = 'freeze';
-const keys = Object[method](...[{ __proto__: null, value: 'other' }] as const);
-const copy = { ...keys, value: 'id' };
-function getValue(): string | undefined {
-  return values[true ? copy.value : keys.value];
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 5, Column: 31, EndLine: 5, EndColumn: 40, MessageId: "unnecessaryType"},
-		}},
-		{Code: values + `function getValue(): string | undefined {
-  return values[['i', null, ...['d']].join('')];
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 2, Column: 31, EndLine: 2, EndColumn: 40, MessageId: "unnecessaryType"},
-		}},
-		{Code: values + `const keys = ['id', 'other'];
-function getValue(): string | undefined {
-  return values[keys.at(-2.5)!];
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 3, Column: 31, EndLine: 3, EndColumn: 40, MessageId: "unnecessaryType"},
-		}},
-		{Code: values + `function read(): string | undefined {
-  return values['idxx'.substring(2, -1)];
-}`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 2, Column: 27, EndLine: 2, EndColumn: 36, MessageId: "unnecessaryType"},
-		}},
-		{Code: values + `function getValue(): string | undefined {
-  const key = { value: 'id' };
-  const alias = key;
-  Object.assign({}, key).value = 'missing';
-  return values[alias.value];
-}
-function afterReassignment(): string | undefined {
-  const key = { value: 'id' };
-  let alias = key;
-  alias = { value: 'other' };
-  alias.value = 'missing';
-  return values[key.value];
-}
-`, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 2, Column: 31, EndLine: 2, EndColumn: 40, MessageId: "unnecessaryType"},
-			{Line: 8, Column: 40, EndLine: 8, EndColumn: 49, MessageId: "unnecessaryType"},
-		}},
-	}
-	lookupError := func(code string) rule_tester.InvalidTestCase {
-		return rule_tester.InvalidTestCase{Code: lookup + code, Errors: []rule_tester.InvalidTestCaseError{
-			{Line: 3, Column: 31, EndLine: 3, EndColumn: 40, MessageId: "unnecessaryType"},
-		}}
-	}
-	for _, code := range []string{
-		"Object.prototype.hasOwnProperty.call(keys, 'value');",
-		"function peek(k: typeof keys) { return k.value; } peek.call(null, keys); peek.apply(null, [keys]); Reflect.apply(peek, null, [keys]);",
-		"function drop(...items: (typeof keys)[]) { items.shift(); } drop(keys);",
-		"Object.assign(keys, { count: 1, value: 'id' });",
-		"const xs = [keys, { value: 'id' }]; xs.shift(); xs[0].value = 'missing';",
-		"function set(...xs: (typeof keys)[]) { xs[1].value = 'missing'; } set(keys, { value: 'id' });",
-		"function set(k: typeof keys, enabled: boolean) { if (enabled) k.value = 'missing'; } set(keys, false); set({ value: 'id' }, true);",
-		"declare function structuredClone<T>(x: T): T; structuredClone(keys).value = 'missing';",
-		"const { ...copy } = keys; copy.value = 'missing';",
-		"function pass(k: typeof keys) { return k; } pass(keys); pass({ value: 'id' }).value = 'missing';",
-		"const [first] = [{ value: 'id' }, keys]; first.value = 'missing';",
-		"const box = { keys, other: { value: 'id' } }; box.other.value = 'missing';",
-		"[keys, { value: 'id' }].at(1)!.value = 'missing';",
-		"[keys, { value: 'id' }].map(k => k)[1].value = 'missing';",
-		"[keys].forEach(k => { k = { ...k }; k.value = 'missing'; });",
-		"function peek(k: typeof keys) { return k.value; } peek.bind(null, keys)();",
-		"function peek(k: typeof keys) { return k.value; } const read = peek.call.bind(peek); read(null, keys);",
-		"function run(fn: (k: typeof keys) => void) { fn(keys); } run(k => void k.value);",
-		"const map = new Map([['key', keys]]); const value = map.get('key')!.value;",
-		"[keys].map(k => ({ ...k }))[0].value = 'missing';",
-		"const list = [keys]; list[0] = { value: 'id' }; list.at(0)!.value = 'missing';",
-		"[keys].filter(() => false).forEach(k => { k.value = 'missing'; });",
-		"[keys, { value: 'id' }].filter((_, i) => i === 1)[0].value = 'missing';",
-		"[keys, { value: 'id' }].find((_, i) => i === 1)!.value = 'missing';",
-		"[keys, { value: 'id' }].slice(1)[0].value = 'missing';",
-		"const map = new Map([['a', keys], ['b', { value: 'id' }]]); map.get('b')!.value = 'missing';",
-		"const map = new Map([['k', keys]]); map.set('k', { value: 'id' }); map.get('k')!.value = 'missing';",
-		"function set(k: typeof keys) { k.value = 'missing'; } const later = set.bind(null, keys);",
-		"function copy(k: typeof keys) { return { ...k }; } const clone = copy.bind(null, keys); clone().value = 'missing';",
-		"const source = { value: 'id' }; const alias = source; alias.value = 'id'; Object.assign(keys, source);",
-		"const xs = [keys]; xs.push({ value: 'id' }); xs.shift(); xs[0].value = 'missing';",
-		"function set(k: typeof keys, enabled: boolean) { if (!enabled) return; k.value = 'missing'; } set(keys, false);",
-	} {
-		invalid = append(invalid, lookupError(code))
-	}
-	invalid = append(invalid, rule_tester.InvalidTestCase{Code: `function first(items: string[]): string | undefined {
+	}, []rule_tester.InvalidTestCase{
+		{Code: `function first(items: string[]): string | undefined {
   const item = items[0];
   if (item === undefined) throw new Error();
   return item;
 }`, Errors: []rule_tester.InvalidTestCaseError{
-		{Line: 1, Column: 43, EndLine: 1, EndColumn: 52, MessageId: "unnecessaryType"},
-	}})
-	for _, test := range []struct{ key, expression string }{
-		{`\ud83d`, "'🔑'[0]"},
-		{`\udd11`, "'🔑'.slice(1)"},
-		{`\ud83d`, "'🔑'.substring(1, 0)"},
-		{"🔑", `'\ud83d'.concat('\udd11')`},
-		{"id", "['id'].at(+'NaN')!"},
-		{"id", "'id'.slice(Number.NaN)"},
-	} {
-		invalid = append(invalid, rule_tester.InvalidTestCase{
-			Code: "declare const values: { '" + test.key + "': string; [key: string]: string };\n" +
-				"function read(): string | undefined { return values[" + test.expression + "]; }",
-			Errors: []rule_tester.InvalidTestCaseError{{Line: 2, Column: 27, EndLine: 2, EndColumn: 36, MessageId: "unnecessaryType"}},
-		})
-	}
-	invalid = append(invalid,
-		lookupError("const other: Record<string, string> = {}; delete other[keys.value];"),
-		lookupError("function reset(k: typeof keys) { k.value = 'id'; } const args: [typeof keys] = [keys]; reset.apply(null, args);"),
-		lookupError("function reset(k: typeof keys) { k.value = 'id'; } const args: [null, typeof keys] = [null, keys]; reset.call(...args);"),
-		lookupError("function copy(this: { slot: typeof keys }, k: typeof keys) { this.slot.value = k.value; } copy.call({ slot: keys }, keys);"),
-		lookupError("function pass(k: typeof keys) { return k; } Reflect.apply(pass, keys, [{ value: 'id' }]).value = 'missing';"),
-		lookupError("function change(k: typeof keys) { k.value = 'missing'; } const later = change.bind(null, keys); void later;"),
-		lookupError("function set(this: typeof keys, k: typeof keys) { this.value = 'missing'; } const run = set.bind({ value: 'id' }); run(keys);"),
-		lookupError("const has = Object.prototype.hasOwnProperty.bind(keys); has('value');"),
-		lookupError("function set(k: typeof keys) { k.value = 'missing'; } const args: [typeof keys] = [keys]; args[0] = { value: 'id' }; set.apply(null, args);"),
-		lookupError("function copy(this: { slot: typeof keys }, k: typeof keys) { this.slot.value = k.value; } const other = { value: 'missing' }; copy.call({ slot: other }, keys); copy.call({ slot: keys }, other);"),
-		lookupError("function set(k: typeof keys) { k.value = 'id'; } const pass = (fn: (k: typeof keys) => void) => fn; const run = pass.bind(null, set); run()(keys);"),
-		lookupError("function copy(this: { slot: typeof keys }, k: typeof keys) { arguments[0] = { value: 'missing' }; this.slot.value = k.value; } copy.call({ slot: keys }, keys);"),
-		lookupError("function set(k: typeof keys) { k.value = 'missing'; } const args: [typeof keys] = [keys]; args.push({ value: 'id' }); args.shift(); set.apply(null, args);"),
-		lookupError("function set(this: typeof keys, k: typeof keys) { this.value = 'missing'; } const run = set.bind({ value: 'id' }); run(keys); run(keys);"),
-		lookupError("[{ value: 'id' }, keys].map(k => ({ k }))[0].k.value = 'missing';"),
-		lookupError("const other = { value: 'missing' }; Object.assign(other, keys); Object.assign(keys, other);"),
-		lookupError("function set(k: typeof keys, enabled: boolean) { if (Boolean(enabled)) return; k.value = 'missing'; } set(keys, true);"),
-		lookupError("function set(k: typeof keys, n: number) { n > 1 && (k.value = 'missing'); } set(keys, 0);"),
-	)
-	valid = append(valid,
-		rule_tester.ValidTestCase{Code: `declare const values: { '\ud83d': string; [key: string]: string };
-function read(): string | undefined { return values['🔑'[1]]; }`},
-		rule_tester.ValidTestCase{Code: values + `function read(): string | undefined { return values[['id'].at(-2)!]; }`},
-	)
-	rule_tester.RunRuleTester(fixtures.GetRootDir(), "tsconfig.minimal.json", t, &NoMisleadingReturnTypeRule, valid, invalid)
+			{Line: 1, Column: 43, EndLine: 1, EndColumn: 52, MessageId: "unnecessaryType"},
+		}},
+	})
 }

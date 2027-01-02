@@ -9,28 +9,37 @@ import (
 	"github.com/typescript-eslint/tsgolint/internal/utils"
 )
 
-// typescript-eslint matches overloads by class and key, even across static
-// and instance members with distinct symbols.
-type overloadKey struct {
-	class *ast.Node
-	kind  keyKind
+// typescript-eslint matches overloads by key, even across static and instance
+// members with distinct symbols.
+type memberKey struct {
 	name  string
+	known bool
 }
 
-func (c *analysis) overloadKey(member *ast.Node) overloadKey {
+// typescript-eslint also reads keys through objects, arrays and calls. A key
+// left unknown here may therefore equal any other key there.
+func (k memberKey) matches(other memberKey) bool {
+	return !k.known || !other.known || k.name == other.name
+}
+
+func (c *analysis) memberKey(member *ast.Node) memberKey {
 	if ast.IsConstructorDeclaration(member) {
-		return overloadKey{member.Parent, scalarKey, "constructor"}
+		return memberKey{"constructor", true}
 	}
 	name := member.Name()
-	if ast.IsPrivateIdentifier(name) {
-		return overloadKey{member.Parent, scalarKey, strings.TrimPrefix(name.Text(), "#")}
+	switch name.Kind {
+	case ast.KindPrivateIdentifier:
+		return memberKey{strings.TrimPrefix(name.Text(), "#"), true}
+	case ast.KindComputedPropertyName:
+		text, known := utils.GetStaticStringValue(c.ctx.TypeChecker, name.Expression())
+		return memberKey{text, known}
 	}
-	value := c.propertyName(name)
-	switch value.kind {
-	case scalarKey, wellKnownSymbol, registeredSymbol:
-		return overloadKey{member.Parent, value.kind, value.String()}
-	}
-	return overloadKey{class: member.Parent}
+	return memberKey{name.Text(), true}
+}
+
+func (c *analysis) isOverloaded(member *ast.Node) bool {
+	signatures := c.overloads[member.Parent]
+	return len(signatures) > 0 && (c.overload(member) != nil || utils.Some(signatures, c.memberKey(member).matches))
 }
 
 // Pair an overload signature with its implementation in the same scope.
@@ -71,9 +80,7 @@ func (c *analysis) shouldSkipFunction(node *ast.Node) bool {
 			return true
 		}
 		c.indexFile()
-		overloaded := node == member && c.overloads.Len() != 0 &&
-			(c.overload(node) != nil || c.overloads.Has(c.overloadKey(member)))
-		if overloaded || c.hasClassContract(member) {
+		if node == member && c.isOverloaded(member) || c.hasClassContract(member) {
 			return true
 		}
 	}

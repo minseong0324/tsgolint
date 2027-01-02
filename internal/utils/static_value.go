@@ -1,56 +1,31 @@
 package utils
 
 import (
-	"math"
 	"strings"
 
 	"github.com/microsoft/TypeScript/tsc/shim/ast"
 	"github.com/microsoft/TypeScript/tsc/shim/checker"
 	"github.com/microsoft/TypeScript/tsc/shim/jsnum"
-	"github.com/typescript-eslint/tsgolint/internal/collections"
 )
 
-// AppendStaticString appends s if the result fits in maxBytes.
-func AppendStaticString(b *strings.Builder, s string, maxBytes int) bool {
-	if len(s) > maxBytes-b.Len() {
-		return false
-	}
-	b.WriteString(s)
-	return true
+type staticPrimitive struct {
+	text     string
+	number   jsnum.Number
+	isNumber bool
 }
 
-type StaticPrimitive struct {
-	Text     string
-	Number   jsnum.Number
-	IsNumber bool
-}
-
-func (value StaticPrimitive) String() string {
-	if value.IsNumber {
-		return value.Number.String()
+func (value staticPrimitive) String() string {
+	if value.isNumber {
+		return value.number.String()
 	}
-	return value.Text
+	return value.text
 }
 
 // GetStaticStringValue returns String(value) for the string or number that eslint-utils'
 // getStaticValue computes for node. It supports literals, templates, `+`, unary `+`/`-`, type
 // assertions and constant variables, which covers the forms used as static property keys.
 func GetStaticStringValue(typeChecker *checker.Checker, node *ast.Node) (string, bool) {
-	var seen collections.Set[*ast.Node]
-	var read func(*ast.Node) (StaticPrimitive, bool)
-	read = func(node *ast.Node) (StaticPrimitive, bool) {
-		node = ast.SkipOuterExpressions(node, ast.OEKAll)
-		if !ast.IsIdentifier(node) {
-			return EvalStaticPrimitive(node, math.MaxInt, read)
-		}
-		initializer := GetConstantVariableInitializer(typeChecker, node)
-		if initializer == nil || !seen.AddIfAbsent(initializer) {
-			return StaticPrimitive{}, false
-		}
-		defer seen.Delete(initializer)
-		return read(initializer)
-	}
-	value, ok := read(node)
+	value, ok := getStaticPrimitive(typeChecker, node, map[*ast.Node]struct{}{})
 	if !ok {
 		return "", false
 	}
@@ -69,65 +44,75 @@ func GetStaticMemberAccessValue(typeChecker *checker.Checker, node *ast.Node) (s
 	return "", false
 }
 
-// EvalStaticPrimitive evaluates string and number expressions using read for their operands.
-func EvalStaticPrimitive(node *ast.Node, maxBytes int, read func(*ast.Node) (StaticPrimitive, bool)) (StaticPrimitive, bool) {
+func getStaticPrimitive(typeChecker *checker.Checker, node *ast.Node, seen map[*ast.Node]struct{}) (staticPrimitive, bool) {
+	node = ast.SkipOuterExpressions(node, ast.OEKAll)
+	if node == nil {
+		return staticPrimitive{}, false
+	}
+
 	switch node.Kind {
 	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
-		return StaticPrimitive{Text: node.Text()}, true
+		return staticPrimitive{text: node.Text()}, true
 	case ast.KindNumericLiteral:
-		return StaticPrimitive{Number: jsnum.FromString(node.Text()), IsNumber: true}, true
+		return staticPrimitive{number: jsnum.FromString(node.Text()), isNumber: true}, true
 	case ast.KindPrefixUnaryExpression:
 		prefix := node.AsPrefixUnaryExpression()
 		if prefix.Operator != ast.KindMinusToken && prefix.Operator != ast.KindPlusToken {
-			return StaticPrimitive{}, false
+			return staticPrimitive{}, false
 		}
-		operand, ok := read(prefix.Operand)
+		operand, ok := getStaticPrimitive(typeChecker, prefix.Operand, seen)
 		if !ok {
-			return StaticPrimitive{}, false
+			return staticPrimitive{}, false
 		}
-		number := operand.Number
-		if !operand.IsNumber {
-			number = jsnum.FromString(operand.Text)
+		number := operand.number
+		if !operand.isNumber {
+			number = jsnum.FromString(operand.text)
 		}
 		if prefix.Operator == ast.KindMinusToken {
 			number = -number
 		}
-		return StaticPrimitive{Number: number, IsNumber: true}, true
+		return staticPrimitive{number: number, isNumber: true}, true
 	case ast.KindTemplateExpression:
 		template := node.AsTemplateExpression()
 		var text strings.Builder
-		if !AppendStaticString(&text, template.Head.Text(), maxBytes) {
-			return StaticPrimitive{}, false
-		}
+		text.WriteString(template.Head.Text())
 		for _, span := range template.TemplateSpans.Nodes {
-			value, ok := read(span.Expression())
-			if !ok || !AppendStaticString(&text, value.String(), maxBytes) ||
-				!AppendStaticString(&text, span.AsTemplateSpan().Literal.Text(), maxBytes) {
-				return StaticPrimitive{}, false
+			value, ok := getStaticPrimitive(typeChecker, span.Expression(), seen)
+			if !ok {
+				return staticPrimitive{}, false
 			}
+			text.WriteString(value.String())
+			text.WriteString(span.AsTemplateSpan().Literal.Text())
 		}
-		return StaticPrimitive{Text: text.String()}, true
+		return staticPrimitive{text: text.String()}, true
 	case ast.KindBinaryExpression:
 		binary := node.AsBinaryExpression()
 		if binary.OperatorToken.Kind != ast.KindPlusToken {
-			return StaticPrimitive{}, false
+			return staticPrimitive{}, false
 		}
-		left, ok := read(binary.Left)
+		left, ok := getStaticPrimitive(typeChecker, binary.Left, seen)
 		if !ok {
-			return StaticPrimitive{}, false
+			return staticPrimitive{}, false
 		}
-		right, ok := read(binary.Right)
+		right, ok := getStaticPrimitive(typeChecker, binary.Right, seen)
 		if !ok {
-			return StaticPrimitive{}, false
+			return staticPrimitive{}, false
 		}
-		if left.IsNumber && right.IsNumber {
-			return StaticPrimitive{Number: left.Number + right.Number, IsNumber: true}, true
+		if left.isNumber && right.isNumber {
+			return staticPrimitive{number: left.number + right.number, isNumber: true}, true
 		}
-		l, r := left.String(), right.String()
-		if len(l) > maxBytes-len(r) {
-			return StaticPrimitive{}, false
+		return staticPrimitive{text: left.String() + right.String()}, true
+	case ast.KindIdentifier:
+		initializer := GetConstantVariableInitializer(typeChecker, node)
+		if initializer == nil {
+			return staticPrimitive{}, false
 		}
-		return StaticPrimitive{Text: l + r}, true
+		if _, ok := seen[initializer]; ok {
+			return staticPrimitive{}, false
+		}
+		seen[initializer] = struct{}{}
+		defer delete(seen, initializer)
+		return getStaticPrimitive(typeChecker, initializer, seen)
 	}
-	return StaticPrimitive{}, false
+	return staticPrimitive{}, false
 }

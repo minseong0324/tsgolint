@@ -12,22 +12,18 @@ func (c *analysis) indexFile() {
 		return
 	}
 	c.writes = make(map[*ast.Symbol]*ast.Node)
+	c.overloads = make(map[*ast.Node][]memberKey)
 
-	var signatures []*ast.Node
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
-		node.ForEachChild(visit)
 		switch node.Kind {
-		case ast.KindIdentifier, ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression,
-			ast.KindPropertyAccessExpression, ast.KindElementAccessExpression:
+		case ast.KindIdentifier, ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression:
 			if ast.IsAssignmentTarget(node) {
 				c.recordWrite(node)
 			}
-		case ast.KindDeleteExpression:
-			c.recordWrite(node.Expression())
 		case ast.KindMethodDeclaration, ast.KindConstructor:
-			if node.Body() == nil && ast.IsClassLike(node.Parent) && !ast.HasAbstractModifier(node) {
-				signatures = append(signatures, node)
+			if class := node.Parent; node.Body() == nil && ast.IsClassLike(class) && !ast.HasAbstractModifier(node) {
+				c.overloads[class] = append(c.overloads[class], c.memberKey(node))
 			}
 		case ast.KindHeritageClause:
 			for _, base := range node.AsHeritageClause().Types.Nodes {
@@ -40,13 +36,9 @@ func (c *analysis) indexFile() {
 				}
 			}
 		}
-		return false
+		return node.ForEachChild(visit)
 	}
 	c.ctx.SourceFile.ForEachChild(visit)
-	// A later assignment can invalidate a computed overload key.
-	for _, signature := range signatures {
-		c.overloads.Add(c.overloadKey(signature))
-	}
 }
 
 // A field initializer has its own scope. Its computed name and type use the enclosing scope.
@@ -72,7 +64,7 @@ func (c *analysis) localBinding(id *ast.Node) *ast.Symbol {
 	}
 	s := utils.GetVariableSymbol(c.ctx.TypeChecker, id)
 	if s != nil {
-		if d := s.ValueDeclaration(); d != nil && (ast.IsDeclarationBindingElement(d) || ast.IsFunctionDeclaration(d)) && ast.GetSourceFileOfNode(d) == c.ctx.SourceFile {
+		if d := s.ValueDeclaration(); d != nil && ast.IsDeclarationBindingElement(d) && ast.GetSourceFileOfNode(d) == c.ctx.SourceFile {
 			return s
 		}
 	}
@@ -138,7 +130,7 @@ func (c *analysis) mayChangeProperty(fn, ref *ast.Node, narrowed *checker.Type) 
 	if c.isReadOnlyCall(fn) {
 		return false
 	}
-	body := functionExpression(fn, false)
+	body := functionExpression(fn)
 	if body == nil || !ast.IsAssignmentExpression(body, true) || !ast.IsAccessExpression(body.AsBinaryExpression().Left) {
 		return true
 	}
@@ -152,23 +144,41 @@ func (c *analysis) mayChangeProperty(fn, ref *ast.Node, narrowed *checker.Type) 
 	return left == nil || right == nil || !ast.IsObjectLiteralExpression(unwrap(left)) || !ast.IsObjectLiteralExpression(unwrap(right)) || left == right
 }
 
-// eslint-utils treats computed keys as part of the assignment target.
-func (c *analysis) invalidateKey(node *ast.Node) bool {
-	if decl := utils.GetVariableDeclaration(c.localBinding(node), c.ctx.SourceFile); decl != nil {
-		c.nonStatic.Add(unwrap(decl.Initializer()))
+// A call signature alone cannot exclude writes through this or arguments.
+func (c *analysis) isReadOnlyCall(decl *ast.Node) bool {
+	if !ast.IsFunctionLikeDeclaration(decl) || decl.Body() == nil {
+		return decl != nil && decl.Kind == ast.KindMethodSignature && ast.IsInterfaceDeclaration(decl.Parent) &&
+			decl.Parent.Name().Text() == "Object" && utils.IsSourceFileDefaultLibrary(c.ctx.Program, ast.GetSourceFileOfNode(decl))
 	}
-	return (ast.IsAccessExpression(node) || ast.IsParenthesizedExpression(node)) && node.ForEachChild(c.invalidateKey)
+	if !utils.Every(decl.Parameters(), func(p *ast.Node) bool { return ast.IsIdentifier(p.Name()) && p.Initializer() == nil }) {
+		return false
+	}
+	body := decl.Body()
+	expr := functionExpression(decl)
+	return ast.IsBlock(body) && len(body.Statements()) == 0 || expr != nil && ast.IsDottedName(expr)
+}
+
+// The only expression a function evaluates, if its body has a single statement.
+func functionExpression(fn *ast.Node) *ast.Node {
+	if !ast.IsFunctionLikeDeclaration(fn) || fn.Body() == nil {
+		return nil
+	}
+	body := fn.Body()
+	if !ast.IsBlock(body) {
+		return unwrap(body)
+	}
+	stmts := body.Statements()
+	if len(stmts) != 1 {
+		return nil
+	}
+	if stmt := stmts[0]; (ast.IsReturnStatement(stmt) || ast.IsExpressionStatement(stmt)) && stmt.Expression() != nil {
+		return unwrap(stmt.Expression())
+	}
+	return nil
 }
 
 func (c *analysis) recordWrite(target *ast.Node) {
 	id := ast.SkipOuterExpressions(target, ast.OEKParentheses|ast.OEKAssertions)
-	if ast.IsAccessExpression(id) {
-		switch ast.WalkUpParenthesizedExpressions(id.Parent).Kind {
-		case ast.KindBinaryExpression, ast.KindPrefixUnaryExpression, ast.KindPostfixUnaryExpression:
-			id.ForEachChild(c.invalidateKey)
-		}
-		return
-	}
 	symbol := c.localBinding(id)
 	if symbol == nil {
 		return
