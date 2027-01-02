@@ -43,7 +43,7 @@ func (c *analysis) checkReturns(node, annotation *ast.Node, async bool) {
 		t := cmp.Or(result.typ, tc.GetTypeAtLocation(result.node))
 		ref := c.returnedValue(result.node)
 		returned = append(returned, c.resolve(t, async))
-		if property := c.propertyAfterCalls(ref, t); property != nil {
+		if property := c.propertyAfterCall(ref, t); property != nil {
 			if utils.IsTypeFlagSet(t, checker.TypeFlagsNullable) {
 				return
 			}

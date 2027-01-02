@@ -1725,6 +1725,22 @@ function getStatus(): 'idle' | 'busy' {
   set();
   return state.value;
 }`},
+		// Any call before the return may write the property.
+		{Code: `function getValue(): string | null {
+  const state: { value: string | null } = { value: null };
+  function noop() {}
+  state.value = 'ready';
+  noop();
+  return state.value;
+}`},
+		{Code: `function getValue(): string | null {
+  const state: { value: string | null } = { value: null };
+  function clear() { state.value = null; }
+  state.value = 'ready';
+  clear();
+  const fallback = 'none';
+  return state.value;
+}`},
 	}, []rule_tester.InvalidTestCase{
 		{Code: `function register(name: string | null): string | null {
   name ??= 'read';
@@ -1780,6 +1796,13 @@ function getStatus(): 'idle' | 'busy' {
   return state.value;
 }`, Errors: []rule_tester.InvalidTestCaseError{
 			{Line: 1, Column: 31, EndLine: 1, EndColumn: 35, MessageId: "unnecessaryType"},
+		}},
+		{Code: `declare function log(message: string): void;
+function getName(user: { name: string }): string | null {
+  log('read');
+  return user.name;
+}`, Errors: []rule_tester.InvalidTestCaseError{
+			{Line: 2, Column: 52, EndLine: 2, EndColumn: 56, MessageId: "unnecessaryType"},
 		}},
 	})
 }
@@ -1904,6 +1927,13 @@ function getValue(): string | undefined { return values[names[0]]; }`},
 }`},
 		{Code: `function first(items: string[]): string | undefined {
   const item = items[0];
+  return item;
+}`},
+		{Code: `declare function log(message: string): void;
+function first(items: string[]): string | undefined {
+  const item = items[0];
+  const message = 'first';
+  log(message);
   return item;
 }`},
 	}, []rule_tester.InvalidTestCase{

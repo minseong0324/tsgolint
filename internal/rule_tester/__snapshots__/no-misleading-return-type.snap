@@ -55,6 +55,15 @@ Message: No returned expression requires this type.
    2 |   const state: { value: string | null } = { value: 'ready' };
 ---
 
+[TestCapturedVariableWrites/invalid-6 - 1]
+Diagnostic 1: unnecessaryType (2:52 - 2:55)
+Message: No returned expression requires this type.
+   1 | declare function log(message: string): void;
+   2 | function getName(user: { name: string }): string | null {
+     |                                                    ~~~~
+   3 |   log('read');
+---
+
 [TestClassOverloads/invalid-0 - 1]
 Diagnostic 1: unnecessaryType (5:23 - 5:26)
 Message: No returned expression requires this type.

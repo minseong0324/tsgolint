@@ -54,10 +54,6 @@ func variableScope(node *ast.Node) *ast.Node {
 	}
 }
 
-func unwrap(node *ast.Node) *ast.Node {
-	return ast.SkipOuterExpressions(node, ast.OEKAll)
-}
-
 func (c *analysis) localBinding(id *ast.Node) *ast.Symbol {
 	if !ast.IsIdentifier(id) {
 		return nil
@@ -98,83 +94,25 @@ func (c *analysis) returnedValue(ref *ast.Node) *ast.Node {
 	return ref
 }
 
-// Calls can invalidate a narrowed property without reassigning its owner.
-func (c *analysis) propertyAfterCalls(ref *ast.Node, narrowed *checker.Type) *checker.Type {
+// A call can change a narrowed property without reassigning its owner.
+func (c *analysis) propertyAfterCall(ref *ast.Node, narrowed *checker.Type) *checker.Type {
 	if !ast.IsAccessExpression(ref) {
 		return nil
 	}
 	name := ast.GetElementOrPropertyAccessName(ref)
-	if name == nil {
+	flow := ref.FlowNodeData().FlowNode
+	for isDeclarationFlow(flow) {
+		flow = flow.Antecedent
+	}
+	if name == nil || flow == nil || flow.Flags&ast.FlowFlagsCall == 0 {
 		return nil
 	}
 	tc := c.ctx.TypeChecker
-	for flow := ref.FlowNodeData().FlowNode; flow != nil; flow = flow.Antecedent {
-		if isDeclarationFlow(flow) {
-			continue
-		}
-		if flow.Flags&ast.FlowFlagsCall == 0 {
-			break
-		}
-		declared := tc.GetTypeOfPropertyOfType(tc.GetTypeAtLocation(ref.Expression()), name.Text())
-		if declared == nil || tc.IsTypeAssignableTo(declared, narrowed) {
-			break
-		}
-		if sig := tc.GetResolvedSignature(flow.Node); sig == nil || c.mayChangeProperty(sig.Declaration(), ref, narrowed) {
-			return declared
-		}
-	}
-	return nil
-}
-
-func (c *analysis) mayChangeProperty(fn, ref *ast.Node, narrowed *checker.Type) bool {
-	if c.isReadOnlyCall(fn) {
-		return false
-	}
-	body := functionExpression(fn)
-	if body == nil || !ast.IsAssignmentExpression(body, true) || !ast.IsAccessExpression(body.AsBinaryExpression().Left) {
-		return true
-	}
-	write := body.AsBinaryExpression()
-	tc := c.ctx.TypeChecker
-	if ast.IsPrimitiveLiteralValue(write.Right, true) && tc.IsTypeAssignableTo(tc.GetTypeAtLocation(write.Right), narrowed) {
-		return false
-	}
-	left := utils.GetConstantVariableInitializer(tc, unwrap(write.Left.Expression()))
-	right := utils.GetConstantVariableInitializer(tc, unwrap(ref.Expression()))
-	return left == nil || right == nil || !ast.IsObjectLiteralExpression(unwrap(left)) || !ast.IsObjectLiteralExpression(unwrap(right)) || left == right
-}
-
-// A call signature alone cannot exclude writes through this or arguments.
-func (c *analysis) isReadOnlyCall(decl *ast.Node) bool {
-	if !ast.IsFunctionLikeDeclaration(decl) || decl.Body() == nil {
-		return decl != nil && decl.Kind == ast.KindMethodSignature && ast.IsInterfaceDeclaration(decl.Parent) &&
-			decl.Parent.Name().Text() == "Object" && utils.IsSourceFileDefaultLibrary(c.ctx.Program, ast.GetSourceFileOfNode(decl))
-	}
-	if !utils.Every(decl.Parameters(), func(p *ast.Node) bool { return ast.IsIdentifier(p.Name()) && p.Initializer() == nil }) {
-		return false
-	}
-	body := decl.Body()
-	expr := functionExpression(decl)
-	return ast.IsBlock(body) && len(body.Statements()) == 0 || expr != nil && ast.IsDottedName(expr)
-}
-
-// The only expression a function evaluates, if its body has a single statement.
-func functionExpression(fn *ast.Node) *ast.Node {
-	if !ast.IsFunctionLikeDeclaration(fn) || fn.Body() == nil {
+	declared := tc.GetTypeOfPropertyOfType(tc.GetTypeAtLocation(ref.Expression()), name.Text())
+	if declared == nil || tc.IsTypeAssignableTo(declared, narrowed) {
 		return nil
 	}
-	body := fn.Body()
-	if !ast.IsBlock(body) {
-		return unwrap(body)
-	}
-	stmts := body.Statements()
-	if len(stmts) != 1 {
-		return nil
-	}
-	if stmt := stmts[0]; (ast.IsReturnStatement(stmt) || ast.IsExpressionStatement(stmt)) && stmt.Expression() != nil {
-		return unwrap(stmt.Expression())
-	}
-	return nil
+	return declared
 }
 
 func (c *analysis) recordWrite(target *ast.Node) {
